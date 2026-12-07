@@ -1,0 +1,43 @@
+#!/bin/zsh
+# EXPERIMENTAL. Deploys the PQ EIP-7702 DeleGator to a local EIP-8141 devnet (bogota-devnet-1) through the
+# deterministic CREATE2 deployer, with salt 0. Idempotent.
+#
+# Deploys PQFrameValidator (Yul, needs solc >= 0.8.33 for the osaka EVM), DelegationManager, and
+# PQEIP7702StatelessDeleGator. The EntryPoint is the canonical v0.7 address, which need not exist on the devnet.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+
+SOLC_YUL=${SOLC_YUL:-"$HOME/Library/Application Support/svm/0.8.33/solc-0.8.33"}
+RPC=${RPC:-http://127.0.0.1:8545}
+# Foundry test key 0, funded on the devnet.
+KEY=${KEY:-0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80}
+OWNER=$(cast wallet address "$KEY")
+DEPLOYER=0x4e59b44847b379578588920ca78fbf26c0b4956c
+SALT=0x0000000000000000000000000000000000000000000000000000000000000000
+ENTRY_POINT=0x0000000071727De22E5E9d8BAf0edAc6f37da032
+
+deploy() {
+  local name=$1 initCode=$2 address
+  address=$(cast create2 --deployer $DEPLOYER --salt $SALT --init-code "$initCode" | awk '{print $NF}')
+  if [[ "$(cast code "$address" --rpc-url "$RPC")" == "0x" ]]; then
+    cast send $DEPLOYER "$SALT${initCode#0x}" --private-key "$KEY" --rpc-url "$RPC" >/dev/null
+  fi
+  [[ "$(cast code "$address" --rpc-url "$RPC")" != "0x" ]] || { echo "$name deployment failed" >&2; exit 1; }
+  echo "$name $address" >&2
+  echo "$address"
+}
+
+bytecode() {
+  python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['bytecode']['object'])" "out/$1.sol/$1.json"
+}
+
+forge build src/DelegationManager.sol src/EIP7702/pq/PQEIP7702StatelessDeleGator.sol >/dev/null 2>&1
+
+VALIDATOR_INIT=0x$("$SOLC_YUL" --strict-assembly --evm-version osaka --optimize --bin \
+  src/EIP7702/pq/PQFrameValidator.yul 2>/dev/null | tail -1)
+VALIDATOR=$(deploy PQFrameValidator "$VALIDATOR_INIT")
+
+MANAGER=$(deploy DelegationManager "$(bytecode DelegationManager)$(cast abi-encode 'f(address)' "$OWNER" | cut -c3-)")
+
+DELEGATOR=$(deploy PQEIP7702StatelessDeleGator "$(bytecode PQEIP7702StatelessDeleGator)$(
+  cast abi-encode 'f(address,address,address)' "$MANAGER" $ENTRY_POINT "$VALIDATOR" | cut -c3-)")
