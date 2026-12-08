@@ -10,12 +10,14 @@ import { ERC1271Lib } from "../../libraries/ERC1271Lib.sol";
 /**
  * @title PQ EIP7702 Stateless DeleGator
  * @notice EXPERIMENTAL. Extends the EIP7702StatelessDeleGator with post-quantum validation of EIP-8141 frame
- * transactions, so an upgraded EOA keeps its address while signing with a leanSPHINCS key.
- * @dev The EOA registers the keccak256 hash of its leanSPHINCS public key with `registerPQKey`, typically in the
- * same type-4 transaction that delegates to this contract. Its type-6 frame transactions then use a VERIFY frame
+ * transactions, so an upgraded EOA keeps its address while signing with a post-quantum key.
+ * @dev The EOA registers its signature algorithm and the keccak256 hash of its public key with `registerPQKey`,
+ * typically in the same type-4 transaction that delegates to this contract. Supported algorithms are 1 (ML-DSA-44)
+ * and 2 (leanSPHINCS); the account accepts only its registered algorithm, and switches with another `registerPQKey`
+ * call, e.g. from a frame transaction signed with its current key. Its type-6 frame transactions then use a VERIFY frame
  * calling `validateFrame`, which DELEGATECALLs the Yul frame validator, as Solidity cannot emit the EIP-8141
  * opcodes. To also disable its ECDSA authority permanently, the EOA instead delegates to the PQECDSAMigrator, which
- * registers the key and adopts this contract's code with EIP-8298 SETCODEFROM. The account then holds this code as
+ * registers the algorithm and key and adopts this contract's code with EIP-8298 SETCODEFROM. The account then holds this code as
  * regular code, so the protocol rejects its ECDSA transactions and EIP-7702 authorizations, and ERC-1271 and
  * ERC-4337 ECDSA signatures are rejected here.
  */
@@ -29,18 +31,24 @@ contract PQEIP7702StatelessDeleGator is EIP7702StatelessDeleGator {
     /// ~bytes32(uint256(0xff))
     bytes32 private constant PQ_STORAGE_LOCATION = 0xe4b83957451a0922762215212fffaee705f04248e9638cd1beaea3ed9e55a300;
 
-    /// @dev Yul helper validating leanSPHINCS frame transaction signatures
+    /// @dev Highest supported post-quantum signature algorithm, 1 (ML-DSA-44) and 2 (leanSPHINCS)
+    uint8 public constant MAX_PQ_ALGORITHM = 2;
+
+    /// @dev Yul helper validating post-quantum frame transaction signatures
     address public immutable FRAME_VALIDATOR;
 
     ////////////////////////////// Events //////////////////////////////
 
-    /// @dev Emitted when the post-quantum key hash is registered or rotated
-    event PQKeyRegistered(bytes32 indexed keyHash);
+    /// @dev Emitted when the post-quantum key is registered, rotated, or switches algorithm
+    event PQKeyRegistered(uint8 indexed algorithm, bytes32 indexed keyHash);
 
     ////////////////////////////// Errors //////////////////////////////
 
     /// @dev Error thrown when validating a frame transaction without a registered post-quantum key
     error PQKeyNotRegistered();
+
+    /// @dev Error thrown when registering an unsupported post-quantum signature algorithm
+    error UnsupportedPQAlgorithm(uint8 algorithm);
 
     /// @dev Error thrown when the frame validator rejects the frame transaction
     error InvalidFrameSignature();
@@ -67,45 +75,52 @@ contract PQEIP7702StatelessDeleGator is EIP7702StatelessDeleGator {
     ////////////////////////////// External Methods //////////////////////////////
 
     /**
-     * @notice Registers or rotates the post-quantum key
+     * @notice Registers, rotates, or switches the algorithm of the post-quantum key
      * @dev Called by the EOA itself, either in the type-4 upgrade transaction (ECDSA) or in a SENDER frame of a
      * frame transaction (post-quantum)
-     * @param _keyHash keccak256 of the leanSPHINCS public key
+     * @param _algorithm the signature algorithm, 1 (ML-DSA-44) or 2 (leanSPHINCS)
+     * @param _keyHash keccak256 of the public key
      */
-    function registerPQKey(bytes32 _keyHash) external onlyEntryPointOrSelf {
+    function registerPQKey(uint8 _algorithm, bytes32 _keyHash) external onlyEntryPointOrSelf {
+        if (_algorithm == 0 || _algorithm > MAX_PQ_ALGORITHM) revert UnsupportedPQAlgorithm(_algorithm);
         assembly {
             sstore(PQ_STORAGE_LOCATION, _keyHash)
+            sstore(add(PQ_STORAGE_LOCATION, 1), _algorithm)
         }
-        emit PQKeyRegistered(_keyHash);
+        emit PQKeyRegistered(_algorithm, _keyHash);
     }
 
     /**
      * @notice Validates the frame transaction from its VERIFY frame and approves it
-     * @dev Reverts unless the transaction's signature entry is a valid leanSPHINCS signature by the registered key
+     * @dev Reverts unless the transaction's signature entry is a valid signature by the registered key, using the
+     * registered algorithm
      */
     function validateFrame() external {
-        bytes32 keyHash_ = pqKeyHash();
+        (uint8 algorithm_, bytes32 keyHash_) = pqKey();
         if (keyHash_ == bytes32(0)) revert PQKeyNotRegistered();
 
         address validator_ = FRAME_VALIDATOR;
         bool success_;
 
         assembly {
-            mstore(0, keyHash_)
+            mstore(0, algorithm_)
+            mstore(32, keyHash_)
             // GAS directly precedes DELEGATECALL, as the frame mempool requires.
-            success_ := delegatecall(gas(), validator_, 0, 32, 0, 0)
+            success_ := delegatecall(gas(), validator_, 0, 64, 0, 0)
         }
 
         if (!success_) revert InvalidFrameSignature();
     }
 
     /**
-     * @notice Gets the registered post-quantum key hash
-     * @return keyHash_ keccak256 of the leanSPHINCS public key, or zero if none is registered
+     * @notice Gets the registered post-quantum key
+     * @return algorithm_ the signature algorithm, 1 (ML-DSA-44) or 2 (leanSPHINCS), or zero if none is registered
+     * @return keyHash_ keccak256 of the public key, or zero if none is registered
      */
-    function pqKeyHash() public view returns (bytes32 keyHash_) {
+    function pqKey() public view returns (uint8 algorithm_, bytes32 keyHash_) {
         assembly {
             keyHash_ := sload(PQ_STORAGE_LOCATION)
+            algorithm_ := sload(add(PQ_STORAGE_LOCATION, 1))
         }
     }
 

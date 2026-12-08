@@ -1,11 +1,13 @@
-// PQFrameValidator: validates an EIP-8141 frame transaction signed with leanSPHINCS (bogota-devnet-1).
+// PQFrameValidator: validates an EIP-8141 frame transaction signed with a post-quantum key (bogota-devnet-1).
 //
 // Experimental. DELEGATECALLed by PQEIP7702StatelessDeleGator from a VERIFY frame, so APPROVE runs
 // in the context of the account. Solidity cannot emit the EIP-8141 opcodes, hence this Yul helper.
 //
-// Calldata: keyHash (32 bytes), the registered keccak256 of the leanSPHINCS public key.
-// Signature entry 0 must be an ARBITRARY entry holding pk (32) || sig (7740), with a valid
-// signature over the canonical signature hash, checked by the leanSPHINCS precompile at 0x13.
+// Calldata: algorithm (32 bytes) || keyHash (32 bytes), the account's registered algorithm and keccak256 of
+// its public key. Signature entry 0 must be an ARBITRARY entry holding pk || sig, with a valid signature over
+// the canonical signature hash, checked by the algorithm's devnet precompile:
+//   1: ML-DSA-44,   pk 1312 bytes, sig 2420 bytes, precompile 0x12
+//   2: leanSPHINCS, pk 32 bytes,   sig 7740 bytes, precompile 0x13
 // On success APPROVEs with the scope the frame allows, otherwise reverts.
 object "PQFrameValidator" {
     code {
@@ -14,27 +16,35 @@ object "PQFrameValidator" {
     }
     object "runtime" {
         code {
-            if iszero(eq(calldatasize(), 32)) { revert(0, 0) }
-            let keyHash := calldataload(0)
+            if iszero(eq(calldatasize(), 64)) { revert(0, 0) }
+            let algorithm := calldataload(0)
+            let keyHash := calldataload(32)
+
+            let pkLen, sigLen, precompile
+            switch algorithm
+            case 1 { pkLen := 1312 sigLen := 2420 precompile := 0x12 }
+            case 2 { pkLen := 32 sigLen := 7740 precompile := 0x13 }
+            default { revert(0, 0) }
 
             // SIGPARAM(0, 0x01) scheme must be ARBITRARY (0).
             if verbatim_2i_1o(hex"b4", 0, 0x01) { revert(0, 0) }
             // SIGPARAM(0, 0x03) signature length must be pk + sig.
-            if iszero(eq(verbatim_2i_1o(hex"b4", 0, 0x03), 7772)) { revert(0, 0) }
+            if iszero(eq(verbatim_2i_1o(hex"b4", 0, 0x03), add(pkLen, sigLen))) { revert(0, 0) }
 
-            // Memory: pk (0..32) || sigHash (32..64) || sig (64..7804)
+            // Memory: pk || sigHash (32) || sig
             // SIGDATACOPY(memOffset, dataOffset, length, sigIndex)
-            verbatim_4i_0o(hex"b5", 0, 0, 32, 0)
+            verbatim_4i_0o(hex"b5", 0, 0, pkLen, 0)
             // TXPARAM(0x08) canonical signature hash
-            mstore(32, verbatim_1i_1o(hex"b0", 0x08))
-            verbatim_4i_0o(hex"b5", 64, 32, 7740, 0)
+            mstore(pkLen, verbatim_1i_1o(hex"b0", 0x08))
+            verbatim_4i_0o(hex"b5", add(pkLen, 32), pkLen, sigLen, 0)
 
-            if iszero(eq(keccak256(0, 32), keyHash)) { revert(0, 0) }
+            if iszero(eq(keccak256(0, pkLen), keyHash)) { revert(0, 0) }
 
-            mstore(7808, 0)
-            if iszero(staticcall(gas(), 0x13, 0, 7804, 7808, 32)) { revert(0, 0) }
+            let out := 8192
+            mstore(out, 0)
+            if iszero(staticcall(gas(), precompile, 0, add(add(pkLen, 32), sigLen), out, 32)) { revert(0, 0) }
             if iszero(eq(returndatasize(), 32)) { revert(0, 0) }
-            if iszero(eq(mload(7808), 1)) { revert(0, 0) }
+            if iszero(eq(mload(out), 1)) { revert(0, 0) }
 
             // FRAMEPARAM(TXPARAM(0x0a) current frame, 0x06 approval scope)
             let scope := verbatim_2i_1o(hex"b3", verbatim_1i_1o(hex"b0", 0x0a), 0x06)

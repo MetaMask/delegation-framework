@@ -23,6 +23,10 @@ contract PQEIP7702StatelessDeleGatorTest is BaseTest {
 
     bytes32 internal constant KEY_HASH = keccak256("pq public key");
 
+    uint8 internal constant ML_DSA_44 = 1;
+
+    uint8 internal constant LEAN_SPHINCS = 2;
+
     address internal frameValidator = makeAddr("PQFrameValidator");
 
     PQEIP7702StatelessDeleGator public pqDeleGatorImpl;
@@ -42,32 +46,41 @@ contract PQEIP7702StatelessDeleGatorTest is BaseTest {
     ////////////////////// Tests //////////////////////
 
     function test_registerPQKey_storesKeyHash() public {
-        vm.expectEmit(true, false, false, false, address(aliceDeleGator));
-        emit PQEIP7702StatelessDeleGator.PQKeyRegistered(KEY_HASH);
+        vm.expectEmit(true, true, false, false, address(aliceDeleGator));
+        emit PQEIP7702StatelessDeleGator.PQKeyRegistered(LEAN_SPHINCS, KEY_HASH);
 
         vm.prank(address(aliceDeleGator));
-        aliceDeleGator.registerPQKey(KEY_HASH);
+        aliceDeleGator.registerPQKey(LEAN_SPHINCS, KEY_HASH);
 
-        assertEq(aliceDeleGator.pqKeyHash(), KEY_HASH);
+        _assertPQKey(LEAN_SPHINCS, KEY_HASH);
     }
 
-    function test_registerPQKey_rotatesKeyHash() public {
+    function test_registerPQKey_switchesAlgorithm() public {
         vm.startPrank(address(aliceDeleGator));
-        aliceDeleGator.registerPQKey(KEY_HASH);
-        aliceDeleGator.registerPQKey(bytes32(uint256(1)));
+        aliceDeleGator.registerPQKey(LEAN_SPHINCS, KEY_HASH);
+        aliceDeleGator.registerPQKey(ML_DSA_44, bytes32(uint256(1)));
         vm.stopPrank();
 
-        assertEq(aliceDeleGator.pqKeyHash(), bytes32(uint256(1)));
+        _assertPQKey(ML_DSA_44, bytes32(uint256(1)));
+    }
+
+    function test_registerPQKey_revertsForUnsupportedAlgorithm() public {
+        vm.startPrank(address(aliceDeleGator));
+        vm.expectRevert(abi.encodeWithSelector(PQEIP7702StatelessDeleGator.UnsupportedPQAlgorithm.selector, 0));
+        aliceDeleGator.registerPQKey(0, KEY_HASH);
+        vm.expectRevert(abi.encodeWithSelector(PQEIP7702StatelessDeleGator.UnsupportedPQAlgorithm.selector, 3));
+        aliceDeleGator.registerPQKey(3, KEY_HASH);
+        vm.stopPrank();
     }
 
     function test_registerPQKey_revertsIfNotSelf() public {
         vm.prank(users.bob.addr);
         vm.expectRevert(EIP7702DeleGatorCore.NotEntryPointOrSelf.selector);
-        aliceDeleGator.registerPQKey(KEY_HASH);
+        aliceDeleGator.registerPQKey(LEAN_SPHINCS, KEY_HASH);
     }
 
-    function test_pqKeyHash_isZeroByDefault() public {
-        assertEq(aliceDeleGator.pqKeyHash(), bytes32(0));
+    function test_pqKey_isZeroByDefault() public {
+        _assertPQKey(0, bytes32(0));
     }
 
     function test_validateFrame_revertsWithoutKey() public {
@@ -78,7 +91,7 @@ contract PQEIP7702StatelessDeleGatorTest is BaseTest {
     function test_validateFrame_revertsIfValidatorFails() public {
         vm.etch(frameValidator, hex"60006000fd");
         vm.prank(address(aliceDeleGator));
-        aliceDeleGator.registerPQKey(KEY_HASH);
+        aliceDeleGator.registerPQKey(LEAN_SPHINCS, KEY_HASH);
 
         vm.expectRevert(PQEIP7702StatelessDeleGator.InvalidFrameSignature.selector);
         aliceDeleGator.validateFrame();
@@ -87,8 +100,17 @@ contract PQEIP7702StatelessDeleGatorTest is BaseTest {
     function test_validateFrame_succeedsIfValidatorSucceeds() public {
         vm.etch(frameValidator, hex"00");
         vm.prank(address(aliceDeleGator));
-        aliceDeleGator.registerPQKey(KEY_HASH);
+        aliceDeleGator.registerPQKey(LEAN_SPHINCS, KEY_HASH);
 
+        aliceDeleGator.validateFrame();
+    }
+
+    function test_validateFrame_passesAlgorithmAndKeyHash() public {
+        vm.etch(frameValidator, hex"00");
+        vm.prank(address(aliceDeleGator));
+        aliceDeleGator.registerPQKey(LEAN_SPHINCS, KEY_HASH);
+
+        vm.expectCall(frameValidator, abi.encode(uint256(LEAN_SPHINCS), KEY_HASH));
         aliceDeleGator.validateFrame();
     }
 
@@ -103,11 +125,11 @@ contract PQEIP7702StatelessDeleGatorTest is BaseTest {
 
     function test_migrated_keepsKeyAndValidatesFrames() public {
         vm.prank(address(aliceDeleGator));
-        aliceDeleGator.registerPQKey(KEY_HASH);
+        aliceDeleGator.registerPQKey(LEAN_SPHINCS, KEY_HASH);
         _migrate();
         vm.etch(frameValidator, hex"00");
 
-        assertEq(aliceDeleGator.pqKeyHash(), KEY_HASH);
+        _assertPQKey(LEAN_SPHINCS, KEY_HASH);
         aliceDeleGator.validateFrame();
     }
 
@@ -131,5 +153,11 @@ contract PQEIP7702StatelessDeleGatorTest is BaseTest {
     /// @dev Simulates the PQECDSAMigrator's SETCODEFROM: Alice holds the implementation code as regular code
     function _migrate() internal {
         vm.etch(users.alice.addr, address(pqDeleGatorImpl).code);
+    }
+
+    function _assertPQKey(uint8 _algorithm, bytes32 _keyHash) internal {
+        (uint8 algorithm_, bytes32 keyHash_) = aliceDeleGator.pqKey();
+        assertEq(algorithm_, _algorithm);
+        assertEq(keyHash_, _keyHash);
     }
 }
