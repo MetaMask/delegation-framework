@@ -8,7 +8,8 @@ import { Implementation, SignatureType } from "./utils/Types.t.sol";
 
 /**
  * @title PQ EIP7702 Stateless DeleGator Test
- * @dev Frame validation needs the EIP-8141 opcodes, which the test EVM lacks, so it is tested on a devnet.
+ * @dev Frame validation and the PQECDSAMigrator need the EIP-8141 and EIP-8298 opcodes, which the test EVM lacks,
+ * so they are tested on a devnet. Here the migration is simulated by etching the implementation code.
  */
 contract PQEIP7702StatelessDeleGatorTest is BaseTest {
     ////////////////////// Configure BaseTest //////////////////////
@@ -24,11 +25,6 @@ contract PQEIP7702StatelessDeleGatorTest is BaseTest {
 
     address internal frameValidator = makeAddr("PQFrameValidator");
 
-    address internal ecdsaDisabler = makeAddr("PQECDSADisabler");
-
-    /// @dev Stand-in for the Yul disabler, returning 1, as the test EVM lacks SETSELFDELEGATE
-    bytes internal constant DISABLER_SUCCESS = hex"600160005260206000f3";
-
     PQEIP7702StatelessDeleGator public pqDeleGatorImpl;
 
     PQEIP7702StatelessDeleGator public aliceDeleGator;
@@ -38,7 +34,7 @@ contract PQEIP7702StatelessDeleGatorTest is BaseTest {
     function setUp() public override {
         super.setUp();
 
-        pqDeleGatorImpl = new PQEIP7702StatelessDeleGator(delegationManager, entryPoint, frameValidator, ecdsaDisabler);
+        pqDeleGatorImpl = new PQEIP7702StatelessDeleGator(delegationManager, entryPoint, frameValidator);
         vm.etch(users.alice.addr, bytes.concat(hex"ef0100", abi.encodePacked(pqDeleGatorImpl)));
         aliceDeleGator = PQEIP7702StatelessDeleGator(payable(users.alice.addr));
     }
@@ -96,64 +92,44 @@ contract PQEIP7702StatelessDeleGatorTest is BaseTest {
         aliceDeleGator.validateFrame();
     }
 
-    function test_disableECDSA_revertsWithoutKey() public {
-        vm.etch(ecdsaDisabler, DISABLER_SUCCESS);
-        vm.prank(address(aliceDeleGator));
-        vm.expectRevert(PQEIP7702StatelessDeleGator.PQKeyNotRegistered.selector);
-        aliceDeleGator.disableECDSA();
-    }
-
-    function test_disableECDSA_revertsIfNotSelf() public {
-        vm.prank(users.bob.addr);
-        vm.expectRevert(EIP7702DeleGatorCore.NotEntryPointOrSelf.selector);
-        aliceDeleGator.disableECDSA();
-    }
-
-    function test_disableECDSA_revertsIfDisablerFails() public {
-        vm.etch(ecdsaDisabler, hex"60006000fd");
-        vm.startPrank(address(aliceDeleGator));
-        aliceDeleGator.registerPQKey(KEY_HASH);
-        vm.expectRevert(PQEIP7702StatelessDeleGator.ECDSADisableFailed.selector);
-        aliceDeleGator.disableECDSA();
-        vm.stopPrank();
-    }
-
-    function test_disableECDSA_emitsEvent() public {
-        vm.etch(ecdsaDisabler, DISABLER_SUCCESS);
-        vm.startPrank(address(aliceDeleGator));
-        aliceDeleGator.registerPQKey(KEY_HASH);
-        vm.expectEmit(false, false, false, false, address(aliceDeleGator));
-        emit PQEIP7702StatelessDeleGator.ECDSADisabled();
-        aliceDeleGator.disableECDSA();
-        vm.stopPrank();
-    }
-
-    function test_registerPQKeyAndDisableECDSA_registersAndDisables() public {
-        vm.etch(ecdsaDisabler, DISABLER_SUCCESS);
-        vm.expectEmit(true, false, false, false, address(aliceDeleGator));
-        emit PQEIP7702StatelessDeleGator.PQKeyRegistered(KEY_HASH);
-        vm.expectEmit(false, false, false, false, address(aliceDeleGator));
-        emit PQEIP7702StatelessDeleGator.ECDSADisabled();
-
-        vm.prank(address(aliceDeleGator));
-        aliceDeleGator.registerPQKeyAndDisableECDSA(KEY_HASH);
-
-        assertEq(aliceDeleGator.pqKeyHash(), KEY_HASH);
-    }
-
-    function test_registerPQKeyAndDisableECDSA_revertsWithZeroKey() public {
-        vm.etch(ecdsaDisabler, DISABLER_SUCCESS);
-        vm.prank(address(aliceDeleGator));
-        vm.expectRevert(PQEIP7702StatelessDeleGator.PQKeyNotRegistered.selector);
-        aliceDeleGator.registerPQKeyAndDisableECDSA(bytes32(0));
-    }
-
     function test_isECDSADisabled_falseWhileECDSAEnabled() public {
         assertFalse(aliceDeleGator.isECDSADisabled());
     }
 
+    function test_isECDSADisabled_trueAfterAdoptingCode() public {
+        _migrate();
+        assertTrue(aliceDeleGator.isECDSADisabled());
+    }
+
+    function test_migrated_keepsKeyAndValidatesFrames() public {
+        vm.prank(address(aliceDeleGator));
+        aliceDeleGator.registerPQKey(KEY_HASH);
+        _migrate();
+        vm.etch(frameValidator, hex"00");
+
+        assertEq(aliceDeleGator.pqKeyHash(), KEY_HASH);
+        aliceDeleGator.validateFrame();
+    }
+
+    function test_migrated_rejectsECDSASignatures() public {
+        bytes32 hash_ = keccak256("message");
+        bytes memory signature_ = signHash(users.alice, hash_);
+        assertEq(aliceDeleGator.isValidSignature(hash_, signature_), bytes4(0x1626ba7e));
+
+        _migrate();
+
+        assertEq(aliceDeleGator.isValidSignature(hash_, signature_), bytes4(0xffffffff));
+    }
+
     function test_getVersion() public {
-        assertEq(aliceDeleGator.PQ_VERSION(), "0.2.0");
+        assertEq(aliceDeleGator.PQ_VERSION(), "0.3.0");
         assertEq(aliceDeleGator.VERSION(), "1.3.0");
+    }
+
+    ////////////////////// Helpers //////////////////////
+
+    /// @dev Simulates the PQECDSAMigrator's SETCODEFROM: Alice holds the implementation code as regular code
+    function _migrate() internal {
+        vm.etch(users.alice.addr, address(pqDeleGatorImpl).code);
     }
 }

@@ -2,8 +2,8 @@
 # EXPERIMENTAL. Deploys the PQ EIP-7702 DeleGator to a local EIP-8141 devnet (bogota-devnet-1) through the
 # deterministic CREATE2 deployer, with salt 0. Idempotent.
 #
-# Deploys PQFrameValidator and PQECDSADisabler (Yul, needs solc >= 0.8.33 for the osaka EVM), DelegationManager,
-# and PQEIP7702StatelessDeleGator. The EntryPoint is the canonical v0.7 address, which need not exist on the devnet.
+# Deploys PQFrameValidator (Yul, needs solc >= 0.8.33 for the osaka EVM), DelegationManager,
+# PQEIP7702StatelessDeleGator, and PQECDSAMigrator (Yul), which adopts the DeleGator's code with SETCODEFROM. The EntryPoint is the canonical v0.7 address, which need not exist on the devnet.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -38,9 +38,10 @@ yul() {
 }
 
 VALIDATOR=$(deploy PQFrameValidator "$(yul PQFrameValidator)")
-DISABLER=$(deploy PQECDSADisabler "$(yul PQECDSADisabler)")
 
 MANAGER=$(deploy DelegationManager "$(bytecode DelegationManager)$(cast abi-encode 'f(address)' "$OWNER" | cut -c3-)")
 
 DELEGATOR=$(deploy PQEIP7702StatelessDeleGator "$(bytecode PQEIP7702StatelessDeleGator)$(
-  cast abi-encode 'f(address,address,address,address)' "$MANAGER" $ENTRY_POINT "$VALIDATOR" "$DISABLER" | cut -c3-)")
+  cast abi-encode 'f(address,address,address)' "$MANAGER" $ENTRY_POINT "$VALIDATOR" | cut -c3-)")
+
+MIGRATOR=$(deploy PQECDSAMigrator "$(yul PQECDSAMigrator)$(cast abi-encode 'f(address)' "$DELEGATOR" | cut -c3-)")
