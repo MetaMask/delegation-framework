@@ -11,8 +11,10 @@ import { ERC1271Lib } from "../../libraries/ERC1271Lib.sol";
  * @title PQ EIP7702 Stateless DeleGator
  * @notice EXPERIMENTAL. Extends the EIP7702StatelessDeleGator with post-quantum validation of EIP-8141 frame
  * transactions, so an upgraded EOA keeps its address while signing with a post-quantum key.
- * @dev The EOA registers its signature algorithm and the keccak256 hash of its public key with `registerPQKey`,
- * typically in the same type-4 transaction that delegates to this contract. Supported algorithms are 1 (ML-DSA-44)
+ * @dev The EOA registers its signature algorithm and public key with `registerPQKey`, typically in the same type-4
+ * transaction that delegates to this contract. The key must sign a registration message (proof of possession), so a
+ * key the account cannot sign with, or that the algorithm's precompile rejects, is never registered. The account
+ * stores the keccak256 hash of the key. Supported algorithms are 1 (ML-DSA-44)
  * and 2 (leanSPHINCS); the account accepts only its registered algorithm, and switches with another `registerPQKey`
  * call, e.g. from a frame transaction signed with its current key. Its type-6 frame transactions then use a VERIFY frame
  * calling `validateFrame`, which DELEGATECALLs the Yul frame validator, as Solidity cannot emit the EIP-8141
@@ -25,7 +27,7 @@ contract PQEIP7702StatelessDeleGator is EIP7702StatelessDeleGator {
     ////////////////////////////// State //////////////////////////////
 
     /// @dev The version of the post-quantum extension
-    string public constant PQ_VERSION = "0.3.0";
+    string public constant PQ_VERSION = "0.4.0";
 
     /// @dev keccak256(abi.encode(uint256(keccak256("metamask.storage.PQEIP7702StatelessDeleGator")) - 1)) &
     /// ~bytes32(uint256(0xff))
@@ -33,6 +35,10 @@ contract PQEIP7702StatelessDeleGator is EIP7702StatelessDeleGator {
 
     /// @dev Highest supported post-quantum signature algorithm, 1 (ML-DSA-44) and 2 (leanSPHINCS)
     uint8 public constant MAX_PQ_ALGORITHM = 2;
+
+    /// @dev EIP-712-style typehash of the message the post-quantum key signs to be registered
+    bytes32 public constant PQ_KEY_REGISTRATION_TYPEHASH =
+        keccak256("PQKeyRegistration(uint256 chainId,address account,uint8 algorithm,bytes32 keyHash)");
 
     /// @dev Yul helper validating post-quantum frame transaction signatures
     address public immutable FRAME_VALIDATOR;
@@ -49,6 +55,9 @@ contract PQEIP7702StatelessDeleGator is EIP7702StatelessDeleGator {
 
     /// @dev Error thrown when registering an unsupported post-quantum signature algorithm
     error UnsupportedPQAlgorithm(uint8 algorithm);
+
+    /// @dev Error thrown when the registration signature is not a valid signature by the post-quantum key
+    error InvalidPQKeyRegistrationSignature();
 
     /// @dev Error thrown when the frame validator rejects the frame transaction
     error InvalidFrameSignature();
@@ -79,15 +88,25 @@ contract PQEIP7702StatelessDeleGator is EIP7702StatelessDeleGator {
      * @dev Called by the EOA itself, either in the type-4 upgrade transaction (ECDSA) or in a SENDER frame of a
      * frame transaction (post-quantum)
      * @param _algorithm the signature algorithm, 1 (ML-DSA-44) or 2 (leanSPHINCS)
-     * @param _keyHash keccak256 of the public key
+     * @param _publicKey the public key
+     * @param _signature signature by the key of `getPQKeyRegistrationHash(_algorithm, keccak256(_publicKey))`
      */
-    function registerPQKey(uint8 _algorithm, bytes32 _keyHash) external onlyEntryPointOrSelf {
+    function registerPQKey(uint8 _algorithm, bytes calldata _publicKey, bytes calldata _signature) external onlyEntryPointOrSelf {
         if (_algorithm == 0 || _algorithm > MAX_PQ_ALGORITHM) revert UnsupportedPQAlgorithm(_algorithm);
+        bytes32 keyHash_ = keccak256(_publicKey);
+
+        // The algorithm's devnet precompile, 0x12 (ML-DSA-44) or 0x13 (leanSPHINCS), returns 1 for a valid signature.
+        (bool success_, bytes memory result_) = address(uint160(0x11 + _algorithm))
+            .staticcall(abi.encodePacked(_publicKey, getPQKeyRegistrationHash(_algorithm, keyHash_), _signature));
+        if (!success_ || result_.length != 32 || abi.decode(result_, (uint256)) != 1) {
+            revert InvalidPQKeyRegistrationSignature();
+        }
+
         assembly {
-            sstore(PQ_STORAGE_LOCATION, _keyHash)
+            sstore(PQ_STORAGE_LOCATION, keyHash_)
             sstore(add(PQ_STORAGE_LOCATION, 1), _algorithm)
         }
-        emit PQKeyRegistered(_algorithm, _keyHash);
+        emit PQKeyRegistered(_algorithm, keyHash_);
     }
 
     /**
@@ -110,6 +129,16 @@ contract PQEIP7702StatelessDeleGator is EIP7702StatelessDeleGator {
         }
 
         if (!success_) revert InvalidFrameSignature();
+    }
+
+    /**
+     * @notice Gets the message a post-quantum key signs to be registered on this account
+     * @param _algorithm the signature algorithm
+     * @param _keyHash keccak256 of the public key
+     * @return keccak256(abi.encode(PQ_KEY_REGISTRATION_TYPEHASH, chainId, account, algorithm, keyHash))
+     */
+    function getPQKeyRegistrationHash(uint8 _algorithm, bytes32 _keyHash) public view returns (bytes32) {
+        return keccak256(abi.encode(PQ_KEY_REGISTRATION_TYPEHASH, block.chainid, address(this), _algorithm, _keyHash));
     }
 
     /**

@@ -2,14 +2,19 @@
 // permanently disabling its ECDSA authority.
 //
 // Experimental. The EOA delegates to this contract in its type-4 upgrade transaction and calls itself with its
-// post-quantum algorithm and key hash. SETCODEFROM only runs from the account's own code, so this is the delegation
-// target rather than a helper of the DeleGator. It stores both in the DeleGator's ERC-7201 slots, then
+// post-quantum algorithm, public key, and the key's signature of the DeleGator's registration message (proof of
+// possession), verified with the algorithm's devnet precompile so a key the account cannot use is never registered.
+// SETCODEFROM only runs from the account's own code, so this is the delegation target rather than a helper of the
+// DeleGator. It stores the algorithm and key hash in the DeleGator's ERC-7201 slots, then
 // adopts the DeleGator's code. The account then holds regular code, so the protocol rejects its ECDSA transactions
 // (EIP-3607) and EIP-7702 authorizations, and ecrecover no longer returns it (EIP-8151).
 //
 // Init code: PQECDSAMigrator || delegator (32 bytes), so the deployed code ends with the DeleGator address.
-// Calldata: registerPQKeyAndDisableECDSA(uint8 algorithm, bytes32 keyHash), with algorithm 1 (ML-DSA-44) or
-// 2 (leanSPHINCS) and a nonzero keyHash. Only the account itself may call it. Returns 1, otherwise reverts.
+// Calldata: registerPQKeyAndDisableECDSA(uint8 algorithm, bytes publicKey, bytes signature), with algorithm
+// 1 (ML-DSA-44) or 2 (leanSPHINCS), and a signature by the key of
+// keccak256(abi.encode(PQ_KEY_REGISTRATION_TYPEHASH, chainId, account, algorithm, keccak256(publicKey))), as in
+// PQEIP7702StatelessDeleGator.getPQKeyRegistrationHash. Only the account itself may call it. Returns 1, otherwise
+// reverts.
 object "PQECDSAMigrator" {
     code {
         let size := datasize("runtime")
@@ -21,13 +26,39 @@ object "PQECDSAMigrator" {
         code {
             // A failed upgrade call leaves the delegation in place, so nobody else may claim the account.
             if iszero(eq(caller(), address())) { revert(0, 0) }
-            if iszero(eq(calldatasize(), 68)) { revert(0, 0) }
-            // registerPQKeyAndDisableECDSA(uint8,bytes32)
-            if iszero(eq(shr(224, calldataload(0)), 0x1ad5b78a)) { revert(0, 0) }
+            // registerPQKeyAndDisableECDSA(uint8,bytes,bytes)
+            if iszero(eq(shr(224, calldataload(0)), 0x5cce31a6)) { revert(0, 0) }
             let algorithm := calldataload(4)
-            let keyHash := calldataload(36)
             if or(iszero(algorithm), gt(algorithm, 2)) { revert(0, 0) }
-            if iszero(keyHash) { revert(0, 0) }
+
+            if or(gt(calldataload(36), 0xffff), gt(calldataload(68), 0xffff)) { revert(0, 0) }
+            let pkStart := add(add(4, calldataload(36)), 32)
+            let pkLen := calldataload(sub(pkStart, 32))
+            let sigStart := add(add(4, calldataload(68)), 32)
+            let sigLen := calldataload(sub(sigStart, 32))
+            if or(gt(pkLen, 0xffff), gt(sigLen, 0xffff)) { revert(0, 0) }
+            if gt(add(pkStart, pkLen), calldatasize()) { revert(0, 0) }
+            if gt(add(sigStart, sigLen), calldatasize()) { revert(0, 0) }
+
+            // Memory: pk || registration hash (32) || sig, then scratch
+            calldatacopy(0, pkStart, pkLen)
+            let keyHash := keccak256(0, pkLen)
+            let input := add(add(pkLen, 32), sigLen)
+            calldatacopy(add(pkLen, 32), sigStart, sigLen)
+            let scratch := add(input, 32)
+            // PQ_KEY_REGISTRATION_TYPEHASH
+            mstore(scratch, 0x77357a85302826515b0f895044e2d8d65a71c25c035fbf5bcc6ce9f98d24e257)
+            mstore(add(scratch, 32), chainid())
+            mstore(add(scratch, 64), address())
+            mstore(add(scratch, 96), algorithm)
+            mstore(add(scratch, 128), keyHash)
+            mstore(pkLen, keccak256(scratch, 160))
+
+            // The algorithm's devnet precompile, 0x12 (ML-DSA-44) or 0x13 (leanSPHINCS), returns 1 if valid.
+            mstore(scratch, 0)
+            if iszero(staticcall(gas(), add(0x11, algorithm), 0, input, scratch, 32)) { revert(0, 0) }
+            if iszero(eq(returndatasize(), 32)) { revert(0, 0) }
+            if iszero(eq(mload(scratch), 1)) { revert(0, 0) }
 
             // PQEIP7702StatelessDeleGator PQ_STORAGE_LOCATION, followed by the algorithm
             sstore(0xe4b83957451a0922762215212fffaee705f04248e9638cd1beaea3ed9e55a300, keyHash)
