@@ -8,7 +8,8 @@
 // (EIP-3607) and EIP-7702 authorizations, and ecrecover no longer returns it (EIP-8151).
 //
 // Init code: PQECDSAMigrator || delegator (32 bytes), so the deployed code ends with the DeleGator address.
-// Calldata: algorithm (32 bytes, 1 ML-DSA-44 or 2 leanSPHINCS) || keyHash (32 bytes, nonzero). Only the account itself may call it. Returns 1, otherwise reverts.
+// Calldata: registerPQKeyAndDisableECDSA(uint8 algorithm, bytes32 keyHash), with algorithm 1 (ML-DSA-44) or
+// 2 (leanSPHINCS) and a nonzero keyHash. Only the account itself may call it. Returns 1, otherwise reverts.
 object "PQECDSAMigrator" {
     code {
         let size := datasize("runtime")
@@ -20,9 +21,11 @@ object "PQECDSAMigrator" {
         code {
             // A failed upgrade call leaves the delegation in place, so nobody else may claim the account.
             if iszero(eq(caller(), address())) { revert(0, 0) }
-            if iszero(eq(calldatasize(), 64)) { revert(0, 0) }
-            let algorithm := calldataload(0)
-            let keyHash := calldataload(32)
+            if iszero(eq(calldatasize(), 68)) { revert(0, 0) }
+            // registerPQKeyAndDisableECDSA(uint8,bytes32)
+            if iszero(eq(shr(224, calldataload(0)), 0x1ad5b78a)) { revert(0, 0) }
+            let algorithm := calldataload(4)
+            let keyHash := calldataload(36)
             if or(iszero(algorithm), gt(algorithm, 2)) { revert(0, 0) }
             if iszero(keyHash) { revert(0, 0) }
 
