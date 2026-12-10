@@ -2,7 +2,8 @@
 # EXPERIMENTAL. Deploys the PQ EIP-7702 DeleGator to a local EIP-8141 devnet (bogota-devnet-1) through the
 # deterministic CREATE2 deployer, with salt 0. Idempotent.
 #
-# Deploys the EIP-8130 Keystore authenticators MLDSA44Authenticator and LeanSPHINCSAuthenticator, PQFrameValidator
+# Deploys the reference leanSPHINCS verifier (vendor/lean-sphincs), the EIP-8130 Keystore authenticators
+# MLDSA44Authenticator, LeanSPHINCSAuthenticator and SLHDSAAuthenticator, PQFrameValidator
 # (Yul, needs solc >= 0.8.33 for the osaka EVM), DelegationManager, PQEIP7702StatelessDeleGator, and PQECDSAMigrator
 # (Yul), which adopts the DeleGator's code with SETCODEFROM. The canonical EIP-8130 Keystore must already be deployed. The EntryPoint is the canonical v0.7 address, which need not exist on the devnet.
 set -euo pipefail
@@ -36,14 +37,22 @@ bytecode() {
 [[ "$(cast code "$KEYSTORE" --rpc-url "$RPC")" != "0x" ]] || { echo "EIP-8130 Keystore $KEYSTORE not deployed" >&2; exit 1; }
 
 forge build src/DelegationManager.sol src/EIP7702/pq/PQEIP7702StatelessDeleGator.sol src/EIP7702/pq/MLDSA44Authenticator.sol \
-  src/EIP7702/pq/LeanSPHINCSAuthenticator.sol >/dev/null 2>&1
+  src/EIP7702/pq/LeanSPHINCSAuthenticator.sol src/EIP7702/pq/SLHDSAAuthenticator.sol >/dev/null 2>&1
 
 yul() {
   echo 0x$("$SOLC_YUL" --strict-assembly --evm-version osaka --optimize --bin "yul/pq/$1.yul" 2>/dev/null | tail -1)
 }
 
+# The settings of the reference repository (lean-sphincs evm/foundry.toml)
+leanSphincs() {
+  echo 0x$("$SOLC_YUL" --via-ir --optimize --optimize-runs 1000000 --evm-version cancun --bin \
+    vendor/lean-sphincs/LeanSphincs.sol 2>/dev/null | tail -1)
+}
+
 deploy MLDSA44Authenticator "$(bytecode MLDSA44Authenticator)" >/dev/null
-deploy LeanSPHINCSAuthenticator "$(bytecode LeanSPHINCSAuthenticator)" >/dev/null
+LEAN_SPHINCS=$(deploy LeanSphincs "$(leanSphincs)")
+deploy LeanSPHINCSAuthenticator "$(bytecode LeanSPHINCSAuthenticator)$(cast abi-encode 'f(address)' "$LEAN_SPHINCS" | cut -c3-)" >/dev/null
+deploy SLHDSAAuthenticator "$(bytecode SLHDSAAuthenticator)" >/dev/null
 
 VALIDATOR=$(deploy PQFrameValidator "$(yul PQFrameValidator)")
 
