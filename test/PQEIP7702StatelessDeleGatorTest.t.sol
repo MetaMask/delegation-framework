@@ -3,9 +3,8 @@ pragma solidity 0.8.23;
 
 import { IAuthenticator } from "../src/EIP7702/pq/interfaces/IAuthenticator.sol";
 import { IKeystore } from "../src/EIP7702/pq/interfaces/IKeystore.sol";
-import { LeanSPHINCSAuthenticator } from "../src/EIP7702/pq/LeanSPHINCSAuthenticator.sol";
-import { MLDSA44Authenticator } from "../src/EIP7702/pq/MLDSA44Authenticator.sol";
 import { PQEIP7702StatelessDeleGator } from "../src/EIP7702/pq/PQEIP7702StatelessDeleGator.sol";
+import { EIP7702DeleGatorCore } from "../src/EIP7702/EIP7702DeleGatorCore.sol";
 import { BaseTest } from "./utils/BaseTest.t.sol";
 import { Implementation, SignatureType } from "./utils/Types.t.sol";
 
@@ -20,6 +19,8 @@ contract MockKeystore is IKeystore {
     }
 
     mapping(address account => mapping(bytes32 actorId => Actor)) public actors;
+
+    bytes public lastChange;
 
     function authorize(address _account, bytes32 _actorId, address _authenticator, uint16 _scope) external {
         actors[_account][_actorId] = Actor(_authenticator, _scope);
@@ -38,6 +39,11 @@ contract MockKeystore is IKeystore {
         require(uint8(_auth[0]) == 1, "UnknownSignatureType");
         return authenticateActor(_account, keccak256(abi.encode(_account, block.chainid, _hash)), _auth[1:]);
     }
+
+    function applySignedAccountChanges(bytes calldata _change) external {
+        require(_change.length != 0, "NoChanges");
+        lastChange = _change;
+    }
 }
 
 /// @dev Authenticates any data as the actor it is constructed with
@@ -55,9 +61,9 @@ contract MockAuthenticator is IAuthenticator {
 
 /**
  * @title PQ EIP7702 Stateless DeleGator Test
- * @dev Frame validation and the PQECDSAMigrator need the EIP-8141 and EIP-8298 opcodes and the devnet signature
- * precompiles, which the test EVM lacks, so they are tested on a devnet. Here the precompiles and the Keystore are
- * mocked and the migration is simulated by etching the implementation code.
+ * @dev The Yul helpers (PQFrameValidator, PQSetSelfDelegate, PQClaimAuthenticator) need the EIP-8141 and EIP-7851
+ * opcodes, which the test EVM lacks, so they are tested on a devnet. Here they and the Keystore are mocked. The test
+ * EVM also refuses to etch an EIP-7851 0xef0101 delegation, so the ECDSA-disabled state is only tested on a devnet.
  */
 contract PQEIP7702StatelessDeleGatorTest is BaseTest {
     ////////////////////// Configure BaseTest //////////////////////
@@ -73,17 +79,17 @@ contract PQEIP7702StatelessDeleGatorTest is BaseTest {
 
     bytes32 internal constant HASH = keccak256("message");
 
-    /// @dev Returns 1, a valid signature
-    bytes internal constant VALID_PRECOMPILE = hex"600160005260206000f3";
+    bytes32 internal constant KEY = keccak256("claim key");
 
-    /// @dev Returns 0, an invalid signature
-    bytes internal constant INVALID_PRECOMPILE = hex"600060005260206000f3";
+    /// @dev Stores its 32-byte calldata in slot 0 of the calling account and stops, standing in for SETSELFDELEGATE
+    bytes internal constant MOCK_SET_SELF_DELEGATE = hex"60003560005500";
 
-    address internal constant ML_DSA_44_PRECOMPILE = address(0x12);
-
-    address internal constant LEAN_SPHINCS_PRECOMPILE = address(0x13);
+    /// @dev Reverts
+    bytes internal constant REVERTER = hex"60006000fd";
 
     address internal frameValidator = makeAddr("PQFrameValidator");
+
+    address internal setSelfDelegate = makeAddr("PQSetSelfDelegate");
 
     MockKeystore public keystore;
 
@@ -100,68 +106,84 @@ contract PQEIP7702StatelessDeleGatorTest is BaseTest {
 
         keystore = new MockKeystore();
         authenticator = new MockAuthenticator(ACTOR_ID);
-        pqDeleGatorImpl = new PQEIP7702StatelessDeleGator(delegationManager, entryPoint, frameValidator, keystore);
+        pqDeleGatorImpl =
+            new PQEIP7702StatelessDeleGator(delegationManager, entryPoint, frameValidator, setSelfDelegate, keystore);
         vm.etch(users.alice.addr, bytes.concat(hex"ef0100", abi.encodePacked(pqDeleGatorImpl)));
         aliceDeleGator = PQEIP7702StatelessDeleGator(payable(users.alice.addr));
-        vm.etch(ML_DSA_44_PRECOMPILE, VALID_PRECOMPILE);
-        vm.etch(LEAN_SPHINCS_PRECOMPILE, VALID_PRECOMPILE);
-    }
-
-    ////////////////////// Authenticators //////////////////////
-
-    function test_mldsa44Authenticator_returnsKeyHash() public {
-        MLDSA44Authenticator authenticator_ = new MLDSA44Authenticator();
-        bytes memory publicKey_ = _bytes(1312, 0xaa);
-        bytes memory signature_ = _bytes(2420, 0xbb);
-
-        vm.expectCall(ML_DSA_44_PRECOMPILE, abi.encodePacked(publicKey_, HASH, signature_));
-        assertEq(authenticator_.authenticate(HASH, bytes.concat(publicKey_, signature_)), keccak256(publicKey_));
-    }
-
-    function test_leanSPHINCSAuthenticator_returnsKeyHash() public {
-        LeanSPHINCSAuthenticator authenticator_ = new LeanSPHINCSAuthenticator();
-        bytes memory publicKey_ = _bytes(32, 0xaa);
-        bytes memory signature_ = _bytes(7740, 0xbb);
-
-        vm.expectCall(LEAN_SPHINCS_PRECOMPILE, abi.encodePacked(publicKey_, HASH, signature_));
-        assertEq(authenticator_.authenticate(HASH, bytes.concat(publicKey_, signature_)), keccak256(publicKey_));
-    }
-
-    function test_authenticator_returnsZeroForInvalidSignature() public {
-        LeanSPHINCSAuthenticator authenticator_ = new LeanSPHINCSAuthenticator();
-        vm.etch(LEAN_SPHINCS_PRECOMPILE, INVALID_PRECOMPILE);
-
-        assertEq(authenticator_.authenticate(HASH, _bytes(7772, 0xaa)), bytes32(0));
-    }
-
-    function test_authenticator_returnsZeroWithoutPrecompile() public {
-        LeanSPHINCSAuthenticator authenticator_ = new LeanSPHINCSAuthenticator();
-        vm.etch(LEAN_SPHINCS_PRECOMPILE, "");
-
-        assertEq(authenticator_.authenticate(HASH, _bytes(7772, 0xaa)), bytes32(0));
-    }
-
-    function test_authenticator_returnsZeroForWrongLength() public {
-        MLDSA44Authenticator authenticator_ = new MLDSA44Authenticator();
-
-        assertEq(authenticator_.authenticate(HASH, _bytes(3731, 0xaa)), bytes32(0));
-        assertEq(authenticator_.authenticate(HASH, _bytes(3733, 0xaa)), bytes32(0));
+        vm.etch(setSelfDelegate, MOCK_SET_SELF_DELEGATE);
     }
 
     ////////////////////// Frame validation //////////////////////
 
-    function test_validateFrame_passesKeystore() public {
+    function test_validateFrame_passesKeystoreAuthenticatorAndKey() public {
         vm.etch(frameValidator, hex"00");
 
-        vm.expectCall(frameValidator, abi.encode(address(keystore)));
-        aliceDeleGator.validateFrame();
+        vm.expectCall(frameValidator, abi.encodePacked(bytes32(uint256(uint160(address(keystore)))), authenticator, KEY));
+        _validateFrame(abi.encodePacked(PQEIP7702StatelessDeleGator.validateFrame.selector, authenticator, KEY));
     }
 
-    function test_validateFrame_revertsIfValidatorFails() public {
-        vm.etch(frameValidator, hex"60006000fd");
+    function test_validateFrame_selector() public {
+        assertEq(PQEIP7702StatelessDeleGator.validateFrame.selector, bytes4(0x634b01e8));
+    }
+
+    function test_validateFrame_revertsForWrongDataLength() public {
+        vm.etch(frameValidator, hex"00");
 
         vm.expectRevert(PQEIP7702StatelessDeleGator.InvalidFrameSignature.selector);
         aliceDeleGator.validateFrame();
+
+        vm.expectRevert(PQEIP7702StatelessDeleGator.InvalidFrameSignature.selector);
+        _validateFrame(abi.encodePacked(PQEIP7702StatelessDeleGator.validateFrame.selector, authenticator, KEY, uint8(0)));
+    }
+
+    function test_validateFrame_revertsIfValidatorFails() public {
+        vm.etch(frameValidator, REVERTER);
+
+        vm.expectRevert(PQEIP7702StatelessDeleGator.InvalidFrameSignature.selector);
+        _validateFrame(abi.encodePacked(PQEIP7702StatelessDeleGator.validateFrame.selector, authenticator, KEY));
+    }
+
+    ////////////////////// ECDSA disabling //////////////////////
+
+    function test_registerAndDisableECDSA_appliesChangesAndSetsSelfDelegate() public {
+        bytes memory change_ = abi.encodeCall(MockKeystore.applySignedAccountChanges, ("changes"));
+
+        vm.expectCall(address(keystore), change_);
+        vm.expectEmit(users.alice.addr);
+        emit PQEIP7702StatelessDeleGator.ECDSADisabled();
+        vm.prank(users.alice.addr);
+        aliceDeleGator.registerAndDisableECDSA(change_);
+
+        assertEq(keystore.lastChange(), "changes");
+        assertEq(vm.load(users.alice.addr, 0), bytes32(uint256(uint160(address(pqDeleGatorImpl)))));
+        assertEq(aliceDeleGator.DELEGATOR_IMPLEMENTATION(), address(pqDeleGatorImpl));
+    }
+
+    function test_registerAndDisableECDSA_skipsEmptyKeystoreCall() public {
+        vm.prank(users.alice.addr);
+        aliceDeleGator.registerAndDisableECDSA("");
+
+        assertEq(vm.load(users.alice.addr, 0), bytes32(uint256(uint160(address(pqDeleGatorImpl)))));
+    }
+
+    function test_registerAndDisableECDSA_bubblesKeystoreRevert() public {
+        vm.prank(users.alice.addr);
+        vm.expectRevert("NoChanges");
+        aliceDeleGator.registerAndDisableECDSA(abi.encodeCall(MockKeystore.applySignedAccountChanges, ("")));
+    }
+
+    function test_registerAndDisableECDSA_revertsIfSetSelfDelegateFails() public {
+        vm.etch(setSelfDelegate, REVERTER);
+
+        vm.prank(users.alice.addr);
+        vm.expectRevert(PQEIP7702StatelessDeleGator.SetSelfDelegateFailed.selector);
+        aliceDeleGator.registerAndDisableECDSA("");
+    }
+
+    function test_registerAndDisableECDSA_onlyEntryPointOrSelf() public {
+        vm.prank(users.bob.addr);
+        vm.expectRevert(EIP7702DeleGatorCore.NotEntryPointOrSelf.selector);
+        aliceDeleGator.registerAndDisableECDSA("");
     }
 
     ////////////////////// ERC-1271 //////////////////////
@@ -188,32 +210,30 @@ contract PQEIP7702StatelessDeleGatorTest is BaseTest {
         assertEq(aliceDeleGator.isValidSignature(HASH, _envelope()), bytes4(0xffffffff));
     }
 
-    function test_isValidSignature_rejectsSelfKeystoreActorOnceECDSADisabled() public {
-        bytes32 selfActorId_ = bytes32(uint256(uint160(address(users.alice.addr))));
+    function test_isValidSignature_acceptsECDSAWhileEnabled() public {
+        assertEq(aliceDeleGator.isValidSignature(HASH, signHash(users.alice, HASH)), bytes4(0x1626ba7e));
+    }
+
+    function test_isValidSignature_rejectsECDSAForProxyAccount() public {
+        address account_ = makeAddr("PQ account");
+        vm.etch(account_, _erc1167(address(pqDeleGatorImpl)));
+        PQEIP7702StatelessDeleGator deleGator_ = PQEIP7702StatelessDeleGator(payable(account_));
+        keystore.authorize(account_, ACTOR_ID, address(authenticator), 0);
+
+        assertFalse(deleGator_.isECDSADisabled());
+        assertEq(deleGator_.isValidSignature(HASH, signHash(users.alice, HASH)), bytes4(0xffffffff));
+        assertEq(deleGator_.isValidSignature(HASH, _envelope()), bytes4(0x1626ba7e));
+    }
+
+    function test_isValidSignature_rejectsSelfKeystoreActorForProxyAccount() public {
+        address account_ = makeAddr("PQ account");
+        vm.etch(account_, _erc1167(address(pqDeleGatorImpl)));
+        bytes32 selfActorId_ = bytes32(uint256(uint160(account_)));
         MockAuthenticator self_ = new MockAuthenticator(selfActorId_);
-        keystore.authorize(users.alice.addr, selfActorId_, address(self_), 0);
-        bytes memory envelope_ = abi.encodePacked(uint8(1), address(self_), "sig");
-        assertEq(aliceDeleGator.isValidSignature(HASH, envelope_), bytes4(0x1626ba7e));
+        keystore.authorize(account_, selfActorId_, address(self_), 0);
 
-        _migrate();
-
-        assertEq(aliceDeleGator.isValidSignature(HASH, envelope_), bytes4(0xffffffff));
-    }
-
-    function test_isValidSignature_acceptsKeystoreActorOnceECDSADisabled() public {
-        keystore.authorize(users.alice.addr, ACTOR_ID, address(authenticator), 0);
-        _migrate();
-
-        assertEq(aliceDeleGator.isValidSignature(HASH, _envelope()), bytes4(0x1626ba7e));
-    }
-
-    function test_migrated_rejectsECDSASignatures() public {
-        bytes memory signature_ = signHash(users.alice, HASH);
-        assertEq(aliceDeleGator.isValidSignature(HASH, signature_), bytes4(0x1626ba7e));
-
-        _migrate();
-
-        assertEq(aliceDeleGator.isValidSignature(HASH, signature_), bytes4(0xffffffff));
+        bytes memory envelope_ = abi.encodePacked(uint8(1), address(self_), KEY);
+        assertEq(PQEIP7702StatelessDeleGator(payable(account_)).isValidSignature(HASH, envelope_), bytes4(0xffffffff));
     }
 
     ////////////////////// ECDSA //////////////////////
@@ -222,32 +242,30 @@ contract PQEIP7702StatelessDeleGatorTest is BaseTest {
         assertFalse(aliceDeleGator.isECDSADisabled());
     }
 
-    function test_isECDSADisabled_trueAfterAdoptingCode() public {
-        _migrate();
-        assertTrue(aliceDeleGator.isECDSADisabled());
-    }
-
     function test_getVersion() public {
-        assertEq(aliceDeleGator.PQ_VERSION(), "0.5.0");
+        assertEq(aliceDeleGator.PQ_VERSION(), "0.6.0");
         assertEq(aliceDeleGator.VERSION(), "1.3.0");
         assertEq(address(aliceDeleGator.KEYSTORE()), address(keystore));
+        assertEq(aliceDeleGator.FRAME_VALIDATOR(), frameValidator);
+        assertEq(aliceDeleGator.SET_SELF_DELEGATE(), setSelfDelegate);
     }
 
     ////////////////////// Helpers //////////////////////
 
-    /// @dev Simulates the PQECDSAMigrator's SETCODEFROM: Alice holds the implementation code as regular code
-    function _migrate() internal {
-        vm.etch(users.alice.addr, address(pqDeleGatorImpl).code);
+    function _validateFrame(bytes memory _data) internal {
+        (bool success_, bytes memory result_) = address(aliceDeleGator).call(_data);
+        if (!success_) {
+            assembly {
+                revert(add(result_, 32), mload(result_))
+            }
+        }
     }
 
     function _envelope() internal view returns (bytes memory) {
-        return abi.encodePacked(uint8(1), address(authenticator), "pk || sig");
+        return abi.encodePacked(uint8(1), address(authenticator), KEY);
     }
 
-    function _bytes(uint256 _length, bytes1 _value) internal pure returns (bytes memory bytes_) {
-        bytes_ = new bytes(_length);
-        for (uint256 i_; i_ < _length; ++i_) {
-            bytes_[i_] = _value;
-        }
+    function _erc1167(address _implementation) internal pure returns (bytes memory) {
+        return abi.encodePacked(hex"363d3d373d3d3d363d73", _implementation, hex"5af43d82803e903d91602b57fd5bf3");
     }
 }

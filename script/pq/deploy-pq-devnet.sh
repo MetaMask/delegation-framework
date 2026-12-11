@@ -1,18 +1,19 @@
 #!/usr/bin/env bash
-# EXPERIMENTAL. Deploys the PQ EIP-7702 DeleGator to a local EIP-8141 devnet (bogota-devnet-1) through the
+# EXPERIMENTAL. Deploys the PQ EIP-7702 DeleGator to a local EIP-8141 devnet (hegota-devnet-0 based PoC) through the
 # deterministic CREATE2 deployer, with salt 0. Idempotent.
 #
-# Deploys the reference leanSPHINCS verifier (vendor/lean-sphincs), the EIP-8130 Keystore authenticators
-# MLDSA44Authenticator, LeanSPHINCSAuthenticator and SLHDSAAuthenticator, PQFrameValidator
-# (Yul, needs solc >= 0.8.33 for the osaka EVM), DelegationManager, PQEIP7702StatelessDeleGator, and PQECDSAMigrator
-# (Yul), which adopts the DeleGator's code with SETCODEFROM. Deploys the canonical EIP-8130 Keystore first if it is
-# missing (vendor/eip-8130). The EntryPoint is the canonical v0.7 address, which need not exist on the devnet.
+# Deploys the EIP-8130 Keystore claim authenticators (yul/pq/PQClaimAuthenticator.yul) for leanSPHINCS (verifier
+# 0x81a3), ML-DSA-44 (0x81a4) and SLH-DSA-SHA2-128s (0x81a5), the Yul helpers PQFrameValidator and PQSetSelfDelegate
+# (EIP-7851 SETSELFDELEGATE), DelegationManager and PQEIP7702StatelessDeleGator. Deploys the canonical EIP-8130 Keystore
+# first if it is missing (vendor/eip-8130). The EntryPoint is the canonical v0.7 address, which need not exist on the
+# devnet. With OFFLINE=1, only prints the addresses, without a chain.
 #
-# Needs Foundry and python3. Uses SOLC_YUL, else solc 0.8.33 from svm, else downloads it to cache/solc.
+# Needs Foundry and python3. Compiles the Yul with SOLC_YUL, else solc 0.8.33 from svm, else downloads it to cache/solc.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 RPC=${RPC:-http://127.0.0.1:8545}
+OFFLINE=${OFFLINE:-}
 # Foundry test key 0, funded on the devnet.
 KEY=${KEY:-0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80}
 OWNER=$(cast wallet address "$KEY")
@@ -24,10 +25,12 @@ KEYSTORE=${KEYSTORE:-0x813012Bd8D971928475235BBac6F0488c4A100AC}
 deploy() {
   local name=$1 initCode=$2 address
   address=$(cast create2 --deployer $DEPLOYER --salt $SALT --init-code "$initCode" | awk '{print $NF}')
-  if [[ "$(cast code "$address" --rpc-url "$RPC")" == "0x" ]]; then
-    cast send $DEPLOYER "$SALT${initCode#0x}" --private-key "$KEY" --rpc-url "$RPC" >/dev/null
+  if [[ -z "$OFFLINE" ]]; then
+    if [[ "$(cast code "$address" --rpc-url "$RPC")" == "0x" ]]; then
+      cast send $DEPLOYER "$SALT${initCode#0x}" --private-key "$KEY" --rpc-url "$RPC" >/dev/null
+    fi
+    [[ "$(cast code "$address" --rpc-url "$RPC")" != "0x" ]] || { echo "$name deployment failed" >&2; exit 1; }
   fi
-  [[ "$(cast code "$address" --rpc-url "$RPC")" != "0x" ]] || { echo "$name deployment failed" >&2; exit 1; }
   echo "$name $address" >&2
   echo "$address"
 }
@@ -58,36 +61,35 @@ solc() {
 
 SOLC_YUL=${SOLC_YUL:-$(solc)}
 
-if [[ "$(cast code "$KEYSTORE" --rpc-url "$RPC")" == "0x" ]]; then
-  cast send $DEPLOYER "$(tr -d '[:space:]' < vendor/eip-8130/Keystore.create2.hex)" --private-key "$KEY" --rpc-url "$RPC" >/dev/null
+if [[ -z "$OFFLINE" ]]; then
+  if [[ "$(cast code "$KEYSTORE" --rpc-url "$RPC")" == "0x" ]]; then
+    cast send $DEPLOYER "$(tr -d '[:space:]' < vendor/eip-8130/Keystore.create2.hex)" --private-key "$KEY" --rpc-url "$RPC" >/dev/null
+  fi
+  [[ "$(cast keccak "$(cast code "$KEYSTORE" --rpc-url "$RPC")")" == 0x9437c029a953305cb75e1f0e3fbe9fb92a4115c4b6771406e8fc9bd309113b67 ]] ||
+    { echo "EIP-8130 Keystore $KEYSTORE missing or unexpected" >&2; exit 1; }
 fi
-[[ "$(cast keccak "$(cast code "$KEYSTORE" --rpc-url "$RPC")")" == 0x9437c029a953305cb75e1f0e3fbe9fb92a4115c4b6771406e8fc9bd309113b67 ]] ||
-  { echo "EIP-8130 Keystore $KEYSTORE missing or unexpected" >&2; exit 1; }
 echo "Keystore $KEYSTORE" >&2
 
-forge build src/DelegationManager.sol src/EIP7702/pq/PQEIP7702StatelessDeleGator.sol src/EIP7702/pq/MLDSA44Authenticator.sol \
-  src/EIP7702/pq/LeanSPHINCSAuthenticator.sol src/EIP7702/pq/SLHDSAAuthenticator.sol >/dev/null 2>&1
+forge build src/DelegationManager.sol src/EIP7702/pq/PQEIP7702StatelessDeleGator.sol >/dev/null 2>&1
 
 yul() {
   echo 0x$("$SOLC_YUL" --strict-assembly --evm-version osaka --optimize --bin "yul/pq/$1.yul" 2>/dev/null | tail -1)
 }
 
-# The settings of the reference repository (lean-sphincs evm/foundry.toml)
-leanSphincs() {
-  echo 0x$("$SOLC_YUL" --via-ir --optimize --optimize-runs 1000000 --evm-version cancun --bin \
-    vendor/lean-sphincs/LeanSphincs.sol 2>/dev/null | tail -1)
+# PQClaimAuthenticator || verifier || hashKey
+claimAuthenticator() {
+  echo "$(yul PQClaimAuthenticator)$(cast abi-encode 'f(address,bool)' "$1" "$2" | cut -c3-)"
 }
 
-deploy MLDSA44Authenticator "$(bytecode MLDSA44Authenticator)" >/dev/null
-LEAN_SPHINCS=$(deploy LeanSphincs "$(leanSphincs)")
-deploy LeanSPHINCSAuthenticator "$(bytecode LeanSPHINCSAuthenticator)$(cast abi-encode 'f(address)' "$LEAN_SPHINCS" | cut -c3-)" >/dev/null
-deploy SLHDSAAuthenticator "$(bytecode SLHDSAAuthenticator)" >/dev/null
+deploy LeanSPHINCSAuthenticator "$(claimAuthenticator 0x00000000000000000000000000000000000081a3 true)" >/dev/null
+deploy MLDSA44Authenticator "$(claimAuthenticator 0x00000000000000000000000000000000000081a4 false)" >/dev/null
+deploy SLHDSAAuthenticator "$(claimAuthenticator 0x00000000000000000000000000000000000081a5 true)" >/dev/null
 
 VALIDATOR=$(deploy PQFrameValidator "$(yul PQFrameValidator)")
+SET_SELF_DELEGATE=$(deploy PQSetSelfDelegate "$(yul PQSetSelfDelegate)")
 
 MANAGER=$(deploy DelegationManager "$(bytecode DelegationManager)$(cast abi-encode 'f(address)' "$OWNER" | cut -c3-)")
 
-DELEGATOR=$(deploy PQEIP7702StatelessDeleGator "$(bytecode PQEIP7702StatelessDeleGator)$(
-  cast abi-encode 'f(address,address,address,address)' "$MANAGER" $ENTRY_POINT "$VALIDATOR" "$KEYSTORE" | cut -c3-)")
-
-MIGRATOR=$(deploy PQECDSAMigrator "$(yul PQECDSAMigrator)$(cast abi-encode 'f(address,address)' "$KEYSTORE" "$DELEGATOR" | cut -c3-)")
+deploy PQEIP7702StatelessDeleGator "$(bytecode PQEIP7702StatelessDeleGator)$(
+  cast abi-encode 'f(address,address,address,address,address)' "$MANAGER" $ENTRY_POINT "$VALIDATOR" "$SET_SELF_DELEGATE" \
+    "$KEYSTORE" | cut -c3-)" >/dev/null
