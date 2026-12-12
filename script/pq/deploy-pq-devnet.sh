@@ -8,6 +8,13 @@
 # first if it is missing (vendor/eip-8130). The EntryPoint is the canonical v0.7 address, which need not exist on the
 # devnet. With OFFLINE=1, only prints the addresses, without a chain.
 #
+# PQ_ALGORITHMS (comma-separated, default leanSPHINCS,ML-DSA-44,SLH-DSA-SHA2-128s) selects the algorithms whose
+# authenticators are deployed, e.g. leanSPHINCS alone for a devnet whose geth lacks the other protocol verifiers. Prints
+# "<name> <address>" to stderr for each deployed contract only, and "Skipping <name>: ..." for the others.
+#
+# PQ accounts are not deployed here: wallets deploy them through the deterministic deployer with the PQAccountInit init
+# code (yul/pq/PQAccountInit.yul), which must match PQAccountInitCode.TEMPLATE; this script checks that it does.
+#
 # Needs Foundry and python3. Compiles the Yul with SOLC_YUL, else solc 0.8.33 from svm, else downloads it to cache/solc.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -21,6 +28,7 @@ DEPLOYER=0x4e59b44847b379578588920ca78fbf26c0b4956c
 SALT=0x0000000000000000000000000000000000000000000000000000000000000000
 ENTRY_POINT=0x0000000071727De22E5E9d8BAf0edAc6f37da032
 KEYSTORE=${KEYSTORE:-0x813012Bd8D971928475235BBac6F0488c4A100AC}
+PQ_ALGORITHMS=${PQ_ALGORITHMS:-leanSPHINCS,ML-DSA-44,SLH-DSA-SHA2-128s}
 
 deploy() {
   local name=$1 initCode=$2 address
@@ -81,9 +89,19 @@ claimAuthenticator() {
   echo "$(yul PQClaimAuthenticator)$(cast abi-encode 'f(address,bool)' "$1" "$2" | cut -c3-)"
 }
 
-deploy LeanSPHINCSAuthenticator "$(claimAuthenticator 0x00000000000000000000000000000000000081a3 true)" >/dev/null
-deploy MLDSA44Authenticator "$(claimAuthenticator 0x00000000000000000000000000000000000081a4 false)" >/dev/null
-deploy SLHDSAAuthenticator "$(claimAuthenticator 0x00000000000000000000000000000000000081a5 true)" >/dev/null
+# Deploys the authenticator of an algorithm if PQ_ALGORITHMS selects it.
+authenticator() {
+  local algorithm=$1 name=$2 verifier=$3 hashKey=$4
+  if [[ ",$PQ_ALGORITHMS," != *",$algorithm,"* ]]; then
+    echo "Skipping $name: $algorithm not in PQ_ALGORITHMS" >&2
+    return
+  fi
+  deploy "$name" "$(claimAuthenticator "$verifier" "$hashKey")" >/dev/null
+}
+
+authenticator leanSPHINCS LeanSPHINCSAuthenticator 0x00000000000000000000000000000000000081a3 true
+authenticator ML-DSA-44 MLDSA44Authenticator 0x00000000000000000000000000000000000081a4 false
+authenticator SLH-DSA-SHA2-128s SLHDSAAuthenticator 0x00000000000000000000000000000000000081a5 true
 
 VALIDATOR=$(deploy PQFrameValidator "$(yul PQFrameValidator)")
 SET_SELF_DELEGATE=$(deploy PQSetSelfDelegate "$(yul PQSetSelfDelegate)")
@@ -93,3 +111,8 @@ MANAGER=$(deploy DelegationManager "$(bytecode DelegationManager)$(cast abi-enco
 deploy PQEIP7702StatelessDeleGator "$(bytecode PQEIP7702StatelessDeleGator)$(
   cast abi-encode 'f(address,address,address,address,address)' "$MANAGER" $ENTRY_POINT "$VALIDATOR" "$SET_SELF_DELEGATE" \
     "$KEYSTORE" | cut -c3-)" >/dev/null
+
+ACCOUNT_INIT=$(yul PQAccountInit)
+[[ "$(grep -o 'hex"[0-9a-f]*"' src/EIP7702/pq/PQAccountInitCode.sol | head -1)" == "hex\"${ACCOUNT_INIT#0x}\"" ]] ||
+  { echo "PQAccountInitCode.TEMPLATE does not match yul/pq/PQAccountInit.yul ($ACCOUNT_INIT)" >&2; exit 1; }
+echo "PQAccountInit template: $ACCOUNT_INIT" >&2

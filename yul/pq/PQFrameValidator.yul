@@ -5,9 +5,10 @@
 //
 // Calldata: keystore (32 bytes) || authenticator (20 bytes) || key (32 bytes), the canonical EIP-8130 Keystore followed
 // by the VERIFY frame data after the validateFrame() selector. The signature itself is in a proof frame, which the
-// authenticator checks with HASCLAIM. The Keystore's authenticateActor(account, sigHash, authenticator || key) must
-// authenticate an actor of the account other than its own ECDSA key. An admin actor (scope 0) may approve anything;
-// otherwise execution approval needs OPERATOR (0x01) and payment approval SELF_PAYER (0x02). There is no ECDSA path.
+// authenticator checks with HASCLAIM. The Keystore code is DELEGATECALLed, so the account keeps its Keystore records in
+// its own storage, the only storage the frame mempool allows in the validation prefix. Its
+// authenticateActor(account, sigHash, authenticator || key), with the account itself, must authenticate an actor of the
+// account other than its own ECDSA key. An admin actor (scope 0) may approve anything; otherwise execution approval needs OPERATOR (0x01) and payment approval SELF_PAYER (0x02). There is no ECDSA path.
 // On success APPROVEs with the scope the frame allows, otherwise reverts.
 object "PQFrameValidator" {
     code {
@@ -28,7 +29,7 @@ object "PQFrameValidator" {
             mstore(100, 52)
             calldatacopy(132, 32, 52)
 
-            if iszero(staticcall(gas(), keystore, 0, 184, 0, 64)) { revert(0, 0) }
+            if iszero(delegatecall(gas(), keystore, 0, 184, 0, 64)) { revert(0, 0) }
             if iszero(eq(returndatasize(), 64)) { revert(0, 0) }
             if eq(mload(0), address()) { revert(0, 0) }
             let actorScope := mload(32)
