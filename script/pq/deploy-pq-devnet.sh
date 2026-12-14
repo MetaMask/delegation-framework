@@ -99,7 +99,7 @@ authenticator() {
   deploy "$name" "$(claimAuthenticator "$verifier" "$hashKey")" >/dev/null
 }
 
-authenticator leanSPHINCS LeanSPHINCSAuthenticator 0x00000000000000000000000000000000000081a3 true
+authenticator leanSPHINCS LeanSPHINCSAuthenticator 0x00000000000000000000000000000000000081a3 false
 authenticator ML-DSA-44 MLDSA44Authenticator 0x00000000000000000000000000000000000081a4 false
 authenticator SLH-DSA-SHA2-128s SLHDSAAuthenticator 0x00000000000000000000000000000000000081a5 true
 

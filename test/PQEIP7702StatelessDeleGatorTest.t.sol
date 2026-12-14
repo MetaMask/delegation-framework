@@ -123,7 +123,7 @@ contract PQEIP7702StatelessDeleGatorTest is BaseTest {
         hex"7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe03601600081602082378035828234f58015156039578182fd5b8082525050506014600cf3";
 
     /// @dev Golden vector: authenticator, the devnet LeanSPHINCSAuthenticator
-    address internal constant GOLDEN_AUTHENTICATOR = 0x5F18CFd4F8B334e606a4D537D91aA2631Aa7eC0f;
+    address internal constant GOLDEN_AUTHENTICATOR = 0xC4A8Ca7Cd1cbF6252A9750D4A6697817cD7cbEb3;
 
     /// @dev Golden vector: delegator, the devnet PQEIP7702StatelessDeleGator
     address internal constant GOLDEN_DELEGATOR = 0xfC06B0682304F296Ae04C1c255C3a734d55c1a45;
@@ -179,11 +179,11 @@ contract PQEIP7702StatelessDeleGatorTest is BaseTest {
         bytes memory initCode_ = PQAccountInitCode.initCode(GOLDEN_DELEGATOR, GOLDEN_AUTHENTICATOR, actorId_);
 
         assertEq(actorId_, 0xcebc8882fecbec7fb80d2cf4b312bec018884c2d66667c67a90508214bd8bafc);
-        assertEq(keccak256(initCode_), 0xb3eefb95479222caa3991a740bb321a1f3a858bdbc243deba8035ae54f592db1);
+        assertEq(keccak256(initCode_), 0x673c290f6288bc41e2de63d476ebd1d8c0553cbeeaf5b4a138e7dc460b99392a);
         assertEq(
-            PQAccountInitCode.predict(GOLDEN_DELEGATOR, GOLDEN_AUTHENTICATOR, actorId_), 0xc7343fCe833a77BADa1A56C9A9F90374464E681B
+            PQAccountInitCode.predict(GOLDEN_DELEGATOR, GOLDEN_AUTHENTICATOR, actorId_), 0xc17426aD59979beA2F800e199E8B77863A56EcC1
         );
-        assertEq(_deploy(bytes.concat(bytes32(0), initCode_)), 0xc7343fCe833a77BADa1A56C9A9F90374464E681B);
+        assertEq(_deploy(bytes.concat(bytes32(0), initCode_)), 0xc17426aD59979beA2F800e199E8B77863A56EcC1);
     }
 
     function test_initCode_deploysAtPredictedAddress() public {
