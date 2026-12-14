@@ -7,7 +7,7 @@
 //
 // Init code: PQClaimAuthenticator || verifier (32 bytes) || hashKey (32 bytes), so the deployed code ends with them.
 // - leanSPHINCS: verifier 0x81a3, key = keccak256(pk), hashKey 0
-// - ML-DSA-44: verifier 0x81a4, key = keccak256(pk), hashKey 0
+// - ML-DSA-65: verifier 0x81a4, key = keccak256(pk), hashKey 0
 // - SLH-DSA-SHA2-128s: verifier 0x81a5, key = pk, hashKey 1
 // Calldata: authenticate(bytes32 hash, bytes data), data = the 32-byte claim key. Returns the actor id, keccak256(key)
 // if hashKey is set and otherwise the key itself, if HASCLAIM(verifier, key, hash) holds, otherwise zero.
