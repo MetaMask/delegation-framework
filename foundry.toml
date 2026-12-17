@@ -8,7 +8,7 @@ out = "out"
 libs = ["lib"]
 test = "test"
 solc = "0.8.23"
-fs_permissions = [{ access = "read", path = "./out"},{ access = "read", path = "./broadcast"}, { access = "read-write", path = "./deployments"}]
+fs_permissions = [{ access = "read", path = "./out"},{ access = "read", path = "./broadcast"}, { access = "read", path = "./vendor"}, { access = "read-write", path = "./deployments"}]
 sparse_mode = true
 evm_version = "london"
 optimizer = true

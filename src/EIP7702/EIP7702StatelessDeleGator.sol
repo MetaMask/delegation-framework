@@ -51,7 +51,7 @@ contract EIP7702StatelessDeleGator is EIP7702DeleGatorCore {
      * @param _signature A 65-byte signature produced by the EIP7702 EOA
      * @return The EIP1271 magic value if the signature is valid, otherwise it reverts
      */
-    function _isValidSignature(bytes32 _hash, bytes calldata _signature) internal view override returns (bytes4) {
+    function _isValidSignature(bytes32 _hash, bytes calldata _signature) internal view virtual override returns (bytes4) {
         if (ECDSA.recover(_hash, _signature) == address(this)) return ERC1271Lib.EIP1271_MAGIC_VALUE;
 
         return ERC1271Lib.SIG_VALIDATION_FAILED;
